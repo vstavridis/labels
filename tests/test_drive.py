@@ -215,3 +215,24 @@ def test_folder_tree_is_cached():
     src.list_latest(10)
     folder_queries = [q for q in svc.files().queries[n:] if FOLDER_MIME in q]
     assert folder_queries == []  # second refresh: only the file query, no tree walk
+
+
+def test_each_thread_gets_its_own_drive_client(monkeypatch):
+    """httplib2 is not thread-safe: the page and the photo-stamp worker sharing one Drive client crashed the
+    server (segmentation fault). Every thread must build and keep its own client."""
+    import threading
+    built = []
+
+    def fake_build(*a, **k):
+        built.append(threading.get_ident())
+        return object()
+
+    src = GoogleDriveSource.__new__(GoogleDriveSource)
+    src._creds, src._build, src._local = None, fake_build, threading.local()
+    main = src.service
+    assert src.service is main  # kept within a thread
+    other = []
+    t = threading.Thread(target=lambda: other.append(src.service))
+    t.start()
+    t.join()
+    assert other[0] is not main and len(built) == 2

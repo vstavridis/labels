@@ -108,7 +108,21 @@ class GoogleDriveSource:
                 info, scopes=self.WRITE_SCOPES if write else self.SCOPES)
         else:
             creds = self._credentials(auth, Path(credentials_file), Path(token_file))
-        self.service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        self._creds = creds
+        self._build = build
+        self._local = threading.local()
+        _ = self.service  # fail now (not on first use) if the client cannot be built
+
+    @property
+    def service(self):
+        """The Drive client of THIS thread. The Google client (httplib2) is not thread-safe: the page and the
+        background workers (photo stamps) sharing one connection crashed the whole server (segmentation fault
+        in the SSL read). Each thread gets its own client, built locally from the same credentials."""
+        svc = getattr(self._local, "service", None)
+        if svc is None:
+            svc = self._build("drive", "v3", credentials=self._creds, cache_discovery=False)
+            self._local.service = svc
+        return svc
 
     def _credentials(self, auth: str, credentials_file: Path, token_file: Path):
         if not credentials_file.exists():
@@ -263,7 +277,9 @@ class GoogleDriveSource:
         """Use an already-built Drive service (tests, custom authentication)."""
         obj = cls.__new__(cls)
         obj.folder_id = folder_id
-        obj.service = service
+        obj._creds = None
+        obj._build = lambda *a, **k: service  # the given service, in every thread
+        obj._local = threading.local()
         obj.recursive = recursive
         obj.file_types = file_types
         obj.write = False
