@@ -111,3 +111,63 @@ def test_context_selects_openai(settings):
     os.environ.pop("OPENAI_API_KEY", None)
     with pytest.raises(OcrError, match="OPENAI_API_KEY"):
         ctx.ocr_provider()
+
+
+class ModelClient:
+    """Fake client whose key may use only some models."""
+
+    def __init__(self, allowed, listed=None, list_fails=False):
+        import httpx
+        import openai
+        self.allowed, self.calls = set(allowed), []
+        self._listed, self._list_fails = listed if listed is not None else sorted(allowed), list_fails
+        req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+
+        def create(**kw):
+            self.calls.append((kw["model"], kw.get("reasoning_effort")))
+            if kw["model"] not in self.allowed:
+                raise openai.NotFoundError(f"The model `{kw['model']}` does not exist or you do not have access to it.",
+                                           response=httpx.Response(404, request=req), body=None)
+            msg = SimpleNamespace(content=expected_json(), refusal=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")])
+
+        def models_list():
+            if self._list_fails:
+                raise RuntimeError("no listing")
+            return [SimpleNamespace(id=m) for m in self._listed]
+
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+        self.models = SimpleNamespace(list=models_list)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_model_memory():
+    from vspm.integrations.ocr import openai_provider
+    openai_provider._IN_USE.clear()
+    yield
+    openai_provider._IN_USE.clear()
+
+
+def test_unavailable_model_falls_back_to_one_the_key_can_use_and_keeps_it():
+    c = ModelClient(allowed={"gpt-4.1", "gpt-5.1"}, listed=["gpt-4.1", "gpt-5.1", "gpt-5.1-2025-11-13", "dall-e-3"])
+    ocr = OpenAIOcr("k", model="gpt-5", upload_consent=True, client=c)
+    out = ocr.extract(scan())
+    assert out.model == "gpt-5.1" and ocr.model == "gpt-5.1"  # the newest available, kept for next time
+    assert c.calls == [("gpt-5", "minimal"), ("gpt-5.1", "low")]  # gpt-5.1 has no "minimal" effort
+    c.calls.clear()
+    ocr.extract(scan())
+    OpenAIOcr("k", model="gpt-5", upload_consent=True, client=c).extract(scan())  # a new reader, same server
+    assert c.calls == [("gpt-5.1", "low"), ("gpt-5.1", "low")]
+
+
+def test_newer_model_found_in_the_listing_and_names_tried_when_listing_fails():
+    c = ModelClient(allowed={"gpt-6"}, listed=["gpt-6", "gpt-4o-mini"])
+    assert OpenAIOcr("k", model="gpt-5", upload_consent=True, client=c).extract(scan()).model == "gpt-6"
+    c = ModelClient(allowed={"gpt-4o"}, list_fails=True)
+    assert OpenAIOcr("k", model="gpt-5", upload_consent=True, client=c).extract(scan()).model == "gpt-4o"
+
+
+def test_no_model_available_is_explained():
+    c = ModelClient(allowed=set(), listed=[])
+    with pytest.raises(OcrError, match="No OpenAI vision model is available"):
+        OpenAIOcr("k", model="gpt-5", upload_consent=True, client=c).extract(scan())

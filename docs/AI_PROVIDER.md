@@ -19,7 +19,8 @@
 ## Provider configuration
 
 Providers: **OpenAI** (`VSPM_OCR_PROVIDER=openai`, `OPENAI_API_KEY`, model `VSPM_OCR_OPENAI_MODEL`,
-default `gpt-5`; Structured Outputs with a strict schema of the same fields) and Anthropic Claude
+default `gpt-5`; if the key cannot use that model, the newest vision model it can use is chosen
+automatically and named in the log; Structured Outputs with a strict schema of the same fields) and Anthropic Claude
 (`claude-opus-5-5`, effort `high`). Both use the same prompt, the same validation and the same review
 screen; nothing is printed without your approval. With OpenAI, each document you click *Read with AI*
 on is sent over HTTPS to OpenAI's API; under OpenAI's API terms, API data is not used for training by

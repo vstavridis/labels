@@ -10,10 +10,19 @@ from __future__ import annotations
 
 import base64
 import copy
+import logging
+import re
 
 from vspm.domain.models import ExtractedDocument
 from vspm.integrations.documents import page_images, to_jpeg
 from vspm.integrations.ocr.base import SYSTEM_PROMPT, USER_PROMPT, OcrError, OcrInput, OcrNotAllowedError, OcrOutput
+
+log = logging.getLogger(__name__)
+
+# Tried in this order when the configured model is not available to the key (newest vision models first).
+FALLBACK_MODELS = ["gpt-5.2", "gpt-5.1", "gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o"]
+_IN_USE: dict[str, str] = {}  # configured model -> the model used instead (for this server's lifetime)
+_PLAIN_GPT = re.compile(r"^gpt-(\d+(?:\.\d+)?)(-mini)?$")  # e.g. gpt-5.1, gpt-4.1-mini (no dated snapshots)
 
 REASONING_EFFORT = {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
 DROP_KEYS = {"default", "title"}  # not used by strict structured outputs
@@ -62,7 +71,8 @@ class OpenAIOcr:
             raise OcrError("OPENAI_API_KEY is not set (Streamlit secrets).")
         self._openai = openai
         self.client = client or openai.OpenAI(api_key=api_key, timeout=300, max_retries=2)
-        self.model = model
+        self.configured = model
+        self.model = _IN_USE.get(model, model)
         self.effort = effort
         self.max_side = max_side
 
@@ -78,31 +88,76 @@ class OpenAIOcr:
         parts.append({"type": "text", "text": USER_PROMPT})
         return parts
 
-    def extract(self, doc: OcrInput) -> OcrOutput:
-        o = self._openai
+    def _kwargs(self, model: str, messages: list, effort_override=None) -> dict:
         kwargs = dict(
-            model=self.model,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT},
-                      {"role": "user", "content": self._content(doc)}],
+            model=model,
+            messages=messages,
             response_format={"type": "json_schema", "json_schema": {
                 "name": "extracted_document", "strict": True, "schema": strict_schema()}},
             max_completion_tokens=16000,
         )
-        if self.model.startswith(("gpt-5", "o1", "o3", "o4")):  # reasoning models
-            effort = REASONING_EFFORT.get(self.effort, "minimal")
-            if effort == "minimal" and not self.model.startswith("gpt-5"):
-                effort = "low"  # "minimal" exists for the gpt-5 family only
+        if model.startswith(("gpt-5", "o1", "o3", "o4")):  # reasoning models
+            effort = effort_override or REASONING_EFFORT.get(self.effort, "minimal")
+            if effort == "minimal" and not (model == "gpt-5" or model.startswith("gpt-5-")):
+                effort = "low"  # "minimal" exists for the original gpt-5 models only
             kwargs["reasoning_effort"] = effort
+        return kwargs
+
+    def _candidates(self) -> list[str]:
+        """Models to try when the configured one is not available: those this key can use, newest first."""
         try:
-            resp = self.client.chat.completions.create(**kwargs)
+            available = {m.id for m in self.client.models.list()}
+        except Exception as e:  # noqa: BLE001 - cannot list: try the known names blindly
+            log.info("cannot list OpenAI models: %s", e)
+            return [m for m in FALLBACK_MODELS if m != self.model]
+        out = [m for m in FALLBACK_MODELS if m in available]
+
+        def version(m: str):
+            g = _PLAIN_GPT.match(m)
+            return (float(g.group(1)), g.group(2) is None) if g else (0.0, False)
+        newer = sorted((m for m in available if _PLAIN_GPT.match(m) and version(m)[0] >= 4 and m not in out),
+                       key=version, reverse=True)
+        return [m for m in out + newer if m != self.model]
+
+    def _create(self, model: str, messages: list):
+        o = self._openai
+        try:
+            return self.client.chat.completions.create(**self._kwargs(model, messages))
+        except o.BadRequestError as e:
+            if "reasoning" not in str(e).lower():
+                raise
+            return self.client.chat.completions.create(**self._kwargs(model, messages, effort_override="low"))
+
+    def extract(self, doc: OcrInput) -> OcrOutput:
+        o = self._openai
+        messages = [{"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": self._content(doc)}]
+        try:
+            try:
+                resp = self._create(self.model, messages)
+            except (o.NotFoundError, o.PermissionDeniedError) as first:
+                # The configured model is not available to this key: use the best one it can use, and keep it.
+                resp = None
+                for model in self._candidates():
+                    try:
+                        resp = self._create(model, messages)
+                    except (o.NotFoundError, o.PermissionDeniedError):
+                        continue
+                    log.warning("OpenAI model %s is not available for this key - using %s instead "
+                                "(set VSPM_OCR_OPENAI_MODEL=%s)", self.model, model, model)
+                    self.model = _IN_USE[self.configured] = model
+                    break
+                if resp is None:
+                    raise first
         except o.AuthenticationError as e:
             raise OcrError("OpenAI rejected the API key (OPENAI_API_KEY)") from e
         except o.RateLimitError as e:
             raise OcrError("OpenAI rate limit or quota reached - wait a minute, or check the billing of the "
                            "OpenAI account") from e
-        except o.NotFoundError as e:
-            raise OcrError(f"OpenAI model '{self.model}' is not available for this key "
-                           "(set VSPM_OCR_OPENAI_MODEL)") from e
+        except (o.NotFoundError, o.PermissionDeniedError) as e:
+            raise OcrError(f"No OpenAI vision model is available for this key (tried '{self.model}' and "
+                           f"{', '.join(FALLBACK_MODELS)}); check the OpenAI project's model access, or set "
+                           "VSPM_OCR_OPENAI_MODEL") from e
         except o.BadRequestError as e:
             raise OcrError(f"OpenAI request rejected: {e}") from e
         except o.APIStatusError as e:
